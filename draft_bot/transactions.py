@@ -92,6 +92,13 @@ class PlayerLine:
     years: str
     # (titre de la colonne, valeur), dans l'ordre de SHM : POT, FI, SH, … OFF, DEF, OA.
     ratings: tuple[tuple[str, str], ...]
+    # Pour la fiche de joueur (/joueur) : la main d'un gardien (« Gaucher »), le niveau du joueur
+    # (« NHL », « AHL » ou « Junior »), le nom du groupe sur la page (l'équipe ou son club-école)
+    # et le nom complet de chaque cote donné par SHM (« Tir », « Passes »…), dans l'ordre des cotes.
+    catch: str = ""
+    level: str = ""
+    group: str = ""
+    titles: tuple[str, ...] = ()
 
 
 @dataclass

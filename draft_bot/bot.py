@@ -23,6 +23,8 @@ from . import formatting as fmt
 from . import moves
 from . import shm
 from . import contract_card
+from . import player_card
+from . import players as player_directory
 from . import trade_card
 from . import wheel
 from .storage import DRAFT_CHANNELS, AlreadyRunning, Pick, PickError, Player, Store, normalize, team_display
@@ -144,6 +146,8 @@ class DraftBot(discord.Client):
         self.backup_dir = backup_dir
         # Le compte SHM du bot, ou None s'il n'est pas configuré (SHM_USERNAME et SHM_PASSWORD).
         self.shm = shm_client
+        # La liste des joueurs de chaque ligue SHM, pour la fiche de joueur (/joueur).
+        self.players = player_directory.PlayerDirectory(shm_client) if shm_client is not None else None
         self.shm_status: defaultdict[int, ShmStatus] = defaultdict(ShmStatus)
         # Club-école -> équipe LNH, appris sur l'accueil ou les pages « Effectifs » de chaque ligue.
         self.shm_farms: defaultdict[str, dict[str, str]] = defaultdict(dict)
@@ -2850,7 +2854,8 @@ HELP_TEXT = """\
 2. Clique sur le bouton vert **Faire mon choix** sous ce message.
 3. Choisis ton joueur (ou tape quelques lettres de son nom), puis clique sur **Confirmer**.
 
-Autres commandes : `/statut` montre qui est au tour, `/roue` fait un tirage au sort.
+Autres commandes : `/statut` montre qui est au tour, `/roue` fait un tirage au sort, \
+`/joueur` montre la fiche d'un joueur de la ligue (contrat et cotes SHM).
 Tu préfères taper ? `/draft` suivi du nom du joueur fonctionne aussi."""
 
 ADMIN_HELP = """
@@ -2941,6 +2946,29 @@ def register_commands(bot: DraftBot) -> None:
         else:
             await reply(interaction, "\n".join(lines))
 
+    async def shm_player_autocomplete(interaction: discord.Interaction,
+                                      current: str) -> list[app_commands.Choice[str]]:
+        slug = store.shm_league(interaction.guild_id) if interaction.guild_id else None
+        if bot.players is None or not slug:
+            return []
+        try:
+            found = bot.players.suggestions(slug, current)
+        except Exception:
+            log.exception("Propositions de joueurs impossibles (ligue %s)", slug)
+            return []
+        if found is None:
+            # La liste se prépare (une minute environ la première fois) : le DG peut quand même valider.
+            return [app_commands.Choice(name="⏳ Je prépare la liste des joueurs… continue d'écrire le nom",
+                                        value=(current.strip() or "?")[:100])]
+        return [app_commands.Choice(name=entry.label(), value=entry.value()) for entry in found]
+
+    @tree.command(name="joueur", description="Voir la fiche d'un joueur de la ligue : contrat et cotes SHM")
+    @app_commands.describe(joueur="Commence à taper le nom du joueur")
+    @app_commands.autocomplete(joueur=shm_player_autocomplete)
+    @app_commands.guild_only()
+    async def joueur(interaction: discord.Interaction, joueur: str) -> None:
+        await show_player_card(bot, interaction, joueur)
+
     @tree.command(name="roue", description="Tirer au sort une option, chances égales (ex. : signature d'un joueur autonome)")
     @app_commands.describe(choix="Les options, séparées par des virgules (ex. : ott, stl)",
                            titre="Ce qu'on tire au sort (ex. : le nom du joueur)")
@@ -2972,6 +3000,53 @@ def register_commands(bot: DraftBot) -> None:
         await asyncio.sleep(suspense)
         await interaction.edit_original_response(content=wheel.result_message(title, options, winner),
                                                  allowed_mentions=NO_PINGS)
+
+
+NO_SHM_FOR_CARD = ("La fiche de joueur vient de SHM, et ce serveur n'est pas encore branché sur SHM. "
+                   "Un admin peut le faire avec `/admin` puis **Annonces SHM auto**.")
+
+
+async def show_player_card(bot: DraftBot, interaction: discord.Interaction, text: str) -> None:
+    """Répond à /joueur : la fiche du joueur en image (en texte si l'image ne peut pas être faite)."""
+    slug = bot.store.shm_league(interaction.guild_id)
+    if bot.players is None or not slug:
+        await reply(interaction, NO_SHM_FOR_CARD)
+        return
+    if not text.strip() or text.strip() == "?":
+        await reply(interaction, "Tape le nom du joueur après `/joueur`, puis choisis-le dans la liste.")
+        return
+    # Lire SHM peut prendre un moment (une minute la toute première fois) : « réfléchit… » tout de suite.
+    await interaction.response.defer(thinking=True)
+    try:
+        found, matches = await bot.players.lookup(slug, text)
+    except shm.ShmError as error:
+        await interaction.edit_original_response(
+            content=f"❌ Je n'arrive pas à lire SHM pour l'instant. {error}", allowed_mentions=NO_PINGS)
+        return
+    if found is None:
+        typed = escape_markdown(player_directory.parse_choice(text)[1])
+        if matches:
+            names = ", ".join(escape_markdown(e.label()) for e in matches[:10])
+            more = f" (et {len(matches) - 10} autres)" if len(matches) > 10 else ""
+            content = (f"Plusieurs joueurs correspondent à « {typed} » : {names}{more}. "
+                       "Écris un peu plus du nom et choisis-le dans la liste proposée.")
+        else:
+            content = f"Aucun joueur de la ligue ne correspond à « {typed} ». Vérifie l'orthographe du nom."
+        await interaction.edit_original_response(content=content, allowed_mentions=NO_PINGS)
+        return
+    team_name = trade_card.FRENCH_NAMES.get(found.team) or found.team_name
+    try:
+        png = await asyncio.to_thread(player_card.render_png, found.line, found.team, found.team_name, found.code)
+    except Exception:
+        # Sans image, la fiche part quand même, en texte.
+        log.exception("Fiche de joueur en image impossible, réponse en texte")
+        await interaction.edit_original_response(content=player_card.text_answer(found.line, team_name),
+                                                 allowed_mentions=NO_PINGS)
+        return
+    name = re.sub(r"[^a-z0-9]+", "-", normalize(found.line.name)).strip("-") or "joueur"
+    await interaction.edit_original_response(
+        content=f"🏒 **{escape_markdown(found.line.name)}** · {escape_markdown(team_name)}",
+        attachments=[discord.File(io.BytesIO(png), filename=f"fiche-{name}.png")], allowed_mentions=NO_PINGS)
 
 
 class ConfigError(Exception):
