@@ -565,9 +565,9 @@ def test_time_up_alert_pings_admin_role_once_and_points_to_the_panel(league):
 
 # Les commandes
 
-def test_only_five_simple_commands():
+def test_only_six_simple_commands():
     bot = DraftBot(Store(":memory:"), backup_dir=None)
-    assert sorted(c.name for c in bot.tree.get_commands()) == ["admin", "aide", "draft", "roue", "statut"]
+    assert sorted(c.name for c in bot.tree.get_commands()) == ["admin", "aide", "draft", "joueur", "roue", "statut"]
 
 
 def test_only_admin_command_is_restricted_and_rechecked():
@@ -1281,7 +1281,7 @@ def fake_guilds(monkeypatch):
     monkeypatch.setattr(DraftBot, "guilds", property(lambda self: self.__dict__["joined"]))
 
 
-EXPECTED = ["admin", "aide", "draft", "roue", "statut"]
+EXPECTED = ["admin", "aide", "draft", "joueur", "roue", "statut"]
 
 
 def test_global_commands_are_emptied_but_still_answered():
@@ -2943,3 +2943,91 @@ def test_a_second_server_joining_the_league_does_not_hide_moves_from_the_first(s
         await bot.check_shm()
     run(scenario())
     assert len(channel.texts()) == 1 and "Joshua Roy" in channel.texts()[0]
+
+
+# La fiche de joueur (/joueur)
+
+def card_league(shm_league):
+    bot, store, guild, admin, channel, roles, site = shm_league
+    store.set_shm_league(guild.id, "lnhs_2")
+    site.rosters["COL"] = shm.parse_roster(SHM_ROSTER_STATS)
+    gm = FakeMember(guild, [roles["Canadiens"]])
+    return bot, store, guild, gm, site
+
+
+def test_player_card_is_a_public_image_from_shm(shm_league):
+    from PIL import Image
+    bot, store, guild, gm, site = card_league(shm_league)
+    i = run(command(bot, "joueur", FakeInteraction(guild, gm), "COL|kevin fiala"))
+    assert i.response.deferred.get("ephemeral") is not True  # tout le monde voit la fiche
+    files = i.edit_kwargs[-1]["attachments"]
+    assert len(files) == 1 and files[0].filename == "fiche-kevin-fiala.png"
+    assert Image.open(files[0].fp).format == "PNG"
+    assert i.last == "🏒 **Kevin Fiala** · Avalanche du Colorado"
+    # Une proposition choisie : une seule page lue sur SHM, sans faire toute la liste.
+    assert site.roster_requests == [("lnhs_2", "COL")]
+
+
+def test_player_card_with_a_typed_name_reads_the_league_once(shm_league):
+    bot, store, guild, gm, site = card_league(shm_league)
+    i = run(command(bot, "joueur", FakeInteraction(guild, gm), "samsonov"))
+    assert i.edit_kwargs[-1]["attachments"][0].filename == "fiche-ilya-samsonov.png"
+    # Chaque équipe du classement une fois (30 dans cette ligue), et la page de COL pas relue.
+    assert len(site.roster_requests) == 30 and len(set(site.roster_requests)) == 30
+    run(command(bot, "joueur", FakeInteraction(guild, gm), "fiala"))
+    assert len(site.roster_requests) == 30
+
+
+def test_player_card_falls_back_to_text_if_the_image_fails(shm_league, monkeypatch):
+    bot, store, guild, gm, site = card_league(shm_league)
+
+    def broken(*args):
+        raise OSError("police introuvable")
+    monkeypatch.setattr(bot_module.player_card, "render_png", broken)
+    i = run(command(bot, "joueur", FakeInteraction(guild, gm), "COL|kevin fiala"))
+    assert "attachments" not in i.edit_kwargs[-1]
+    assert "**Kevin Fiala**" in i.last and "4 250 000 $ par saison" in i.last and "```" in i.last
+
+
+def test_player_card_explains_unknown_and_ambiguous_names(shm_league):
+    bot, store, guild, gm, site = card_league(shm_league)
+    i = run(command(bot, "joueur", FakeInteraction(guild, gm), "Gretzky"))
+    assert "Aucun joueur de la ligue" in i.last and "Gretzky" in i.last
+    i = run(command(bot, "joueur", FakeInteraction(guild, gm), "an"))
+    assert "Plusieurs joueurs correspondent" in i.last and "liste proposée" in i.last
+
+
+def test_player_card_when_shm_does_not_answer(shm_league):
+    bot, store, guild, gm, site = card_league(shm_league)
+    site.roster_error = shm.ShmBlocked(shm.BLOCKED_MESSAGE)
+    i = run(command(bot, "joueur", FakeInteraction(guild, gm), "COL|kevin fiala"))
+    assert i.last.startswith("❌ Je n'arrive pas à lire SHM") and "anti-robots" in i.last
+
+
+def test_player_card_needs_shm(shm_league, league):
+    # Un serveur pas branché sur SHM, et un bot sans compte SHM.
+    bot, store, guild, admin, channel, roles, site = shm_league
+    i = run(command(bot, "joueur", FakeInteraction(guild, admin), "fiala"))
+    assert "pas encore branché sur SHM" in i.last and "/admin" in i.last and site.roster_requests == []
+    bot, store, guild, gm_laval, _, _ = league
+    i = run(command(bot, "joueur", FakeInteraction(guild, gm_laval), "fiala"))
+    assert "pas encore branché sur SHM" in i.last
+
+
+def test_player_suggestions_while_typing(shm_league):
+    bot, store, guild, gm, site = card_league(shm_league)
+    complete = bot.tree.get_command("joueur")._params["joueur"].autocomplete
+
+    async def scenario():
+        waiting = await complete(FakeInteraction(guild, gm), "fia")
+        await bot.players.load("lnhs_2")
+        return waiting, await complete(FakeInteraction(guild, gm), "fia")
+    waiting, ready = run(scenario())
+    assert len(waiting) == 1 and "Je prépare la liste" in waiting[0].name and waiting[0].value == "fia"
+    assert [(c.name, c.value) for c in ready] == [("Kevin Fiala · COL · AG/AD", "COL|kevin fiala")]
+
+
+def test_no_suggestions_without_shm(league):
+    bot, store, guild, gm_laval, _, _ = league
+    complete = bot.tree.get_command("joueur")._params["joueur"].autocomplete
+    assert run(complete(FakeInteraction(guild, gm_laval), "fia")) == []

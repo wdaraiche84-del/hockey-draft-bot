@@ -531,3 +531,16 @@ def test_new_rows_of_the_home_page():
     # Plus de 30 actions entre deux lectures : tout est rendu, mais pas sûr.
     gap = [row(f"nouvelle {i}") for i in range(30)]
     assert shm.feed_new_rows(before, gap) == (gap, False)
+
+
+def test_roster_page_tells_the_level_the_group_and_the_goalie_hand():
+    players = shm.parse_roster(ROSTER_STATS)
+    fiala, rask = players["kevin fiala"], players["victor rask"]
+    assert (fiala.level, fiala.group, fiala.catch) == ("NHL", "Colorado Avalanches", "")
+    assert (rask.level, rask.group) == ("AHL", "San Antonio Rampages")
+    assert players["evgeni mizin"].level == "Junior" and players["evgeni mizin"].catch == "Gaucher"
+    assert players["yaroslav byakin"].catch == "Droitier"
+    # Le nom complet de chaque cote, dans le même ordre que les cotes.
+    assert len(fiala.titles) == len(fiala.ratings)
+    assert fiala.titles[:3] == ("Potentiel", "Bagarre", "Tir") and fiala.titles[-1] == "Globale"
+    assert players["ilya samsonov"].titles[2:4] == ("Mitaine", "Bloqueur")

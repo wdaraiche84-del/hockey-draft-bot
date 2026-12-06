@@ -562,6 +562,14 @@ def parse_farm(html: str, code: str) -> tuple[str, str] | None:
 ROSTER_INFO = {"name", "main_pos", "alt_pos", "catch", "age", "salary", "contract_length"}
 
 
+def roster_level(row, group: str, first_group: str | None) -> str:
+    """« NHL » pour le premier groupe de la page (l'équipe), « Junior » pour les juniors, sinon « AHL »."""
+    image = row.find("img")
+    if (image is not None and (image.get("alt") or "").strip().upper() == "JNR") or normalize(group) == "junior":
+        return "Junior"
+    return "NHL" if group == first_group else "AHL"
+
+
 def parse_roster(html: str) -> dict[str, transactions.PlayerLine]:
     """Les joueurs de la page « Effectifs » d'une équipe (LNH, club-école et juniors), par nom normalisé.
 
@@ -573,18 +581,24 @@ def parse_roster(html: str) -> dict[str, transactions.PlayerLine]:
     if is_login_page(soup):
         raise LoginNeeded("SHM demande de se connecter.")
     found: dict[str, transactions.PlayerLine] = {}
+    first_group = None
     for table in soup.find_all("table"):
         head = table.find("thead")
         if head is None:
             continue
-        columns = [(th.get("data-column"), " ".join(th.get_text(" ").split())) for th in head.find_all("th")]
-        if not any(column == "name" for column, _ in columns):
+        columns = [(th.get("data-column"), " ".join(th.get_text(" ").split()), (th.get("data-original-title")
+                    or th.get("title") or "").strip()) for th in head.find_all("th")]
+        if not any(column == "name" for column, _, _ in columns):
             continue
+        heading = table.find_previous("h1")
+        group = " ".join(heading.get_text(" ").split()) if heading is not None else ""
+        if first_group is None:
+            first_group = group
         body = table.find("tbody") or table
         for row in body.find_all("tr", recursive=False):
             info: dict[str, str] = {}
-            ratings = []
-            for (column, label), cell in zip(columns, row.find_all("td", recursive=False)):
+            ratings, titles = [], []
+            for (column, label, full), cell in zip(columns, row.find_all("td", recursive=False)):
                 if not column:
                     continue
                 value = " ".join(cell.get_text(" ").split())
@@ -595,6 +609,7 @@ def parse_roster(html: str) -> dict[str, transactions.PlayerLine]:
                     info[column] = value
                 elif value:
                     ratings.append((label or column, value))
+                    titles.append(full or label or column)
             name = info.get("name")
             if not name:
                 continue
@@ -604,7 +619,8 @@ def parse_roster(html: str) -> dict[str, transactions.PlayerLine]:
                 position = f"{position}/{alt}" if position else alt
             found.setdefault(normalize(name), transactions.PlayerLine(
                 name, position, info.get("age", ""), info.get("salary", ""), info.get("contract_length", ""),
-                tuple(ratings)))
+                tuple(ratings), catch=info.get("catch", ""), level=roster_level(row, group, first_group),
+                group=group, titles=tuple(titles)))
     return found
 
 
